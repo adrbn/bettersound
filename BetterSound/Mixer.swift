@@ -24,6 +24,9 @@ final class Mixer: ObservableObject {
     @Published private var volumes: [String: Float]   // slider position 0...1, persisted
     @Published private var muted: Set<String>
     @Published private var routes: [String: String]   // bundle ID -> device UID, persisted
+    @Published private var eqs: [String: [Float]]     // bundle ID -> band gains in dB, persisted
+    /// App whose equalizer is unfolded in the panel.
+    @Published var eqOpen: String?
 
     private var taps: [String: AppTap] = [:]
     var debugState: String { "volumes=\(volumes) taps=\(taps.mapValues { "\($0.deviceUID) gain=\($0.gain) peak=\($0.peakLevel)" })" }
@@ -43,6 +46,7 @@ final class Mixer: ObservableObject {
         volumes = (defaults.dictionary(forKey: "volumes") as? [String: NSNumber] ?? [:]).mapValues(\.floatValue)
         muted = Set(defaults.stringArray(forKey: "muted") ?? [])
         routes = defaults.dictionary(forKey: "routes") as? [String: String] ?? [:]
+        eqs = (defaults.dictionary(forKey: "eqs") as? [String: [NSNumber]] ?? [:]).mapValues { $0.map(\.floatValue) }
         systemListeners = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice]
             .map { AudioListener(.system, $0, onChange: changed) }
             + [AudioListener(.system, kAudioHardwarePropertyProcessObjectList, onChange: processesChanged)]
@@ -94,6 +98,7 @@ final class Mixer: ObservableObject {
     func volume(_ id: String) -> Float { volumes[id] ?? 1 }
     func isMuted(_ id: String) -> Bool { muted.contains(id) }
     func route(_ id: String) -> String? { routes[id] }
+    func eq(_ id: String) -> [Float] { eqs[id] ?? Equalizer.presets[0].gains }
 
     // MARK: Actions
 
@@ -110,6 +115,11 @@ final class Mixer: ObservableObject {
 
     func setRoute(_ id: String, _ uid: String?) {
         routes[id] = uid
+        save(); apply()
+    }
+
+    func setEQ(_ id: String, _ gains: [Float]) {
+        eqs[id] = Equalizer.isFlat(gains) ? nil : gains
         save(); apply()
     }
 
@@ -230,15 +240,17 @@ final class Mixer: ObservableObject {
             // A chosen device that's gone (headphones unplugged) falls back to the system output;
             // the choice is kept and applies again when the device comes back.
             let chosen = routes[app.id].flatMap { uids.contains($0) ? $0 : nil }
-            guard permission == .granted, gain < 1 || chosen != nil,
+            let gains = eqs[app.id] ?? []
+            guard permission == .granted, gain < 1 || chosen != nil || !gains.isEmpty,
                   let uid = chosen ?? defaultUID else { continue }
             wanted.insert(app.id)
 
             if let tap = taps[app.id], tap.processes == app.processes, tap.deviceUID == uid {
                 tap.gain = gain
+                if tap.eqGains != gains { tap.eqGains = gains }
             } else {
                 taps[app.id] = nil   // tear down the old one before the new tap mutes the app
-                taps[app.id] = AppTap(processes: app.processes, deviceUID: uid, gain: gain)
+                taps[app.id] = AppTap(processes: app.processes, deviceUID: uid, gain: gain, eqGains: gains)
             }
         }
         for id in taps.keys where !wanted.contains(id) { taps[id] = nil }
@@ -248,6 +260,7 @@ final class Mixer: ObservableObject {
         defaults.set(volumes, forKey: "volumes")
         defaults.set(Array(muted), forKey: "muted")
         defaults.set(routes, forKey: "routes")
+        defaults.set(eqs, forKey: "eqs")
     }
 }
 

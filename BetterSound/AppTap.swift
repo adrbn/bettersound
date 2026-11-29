@@ -21,6 +21,12 @@ final class AppTap {
     private let peak = UnsafeMutablePointer<Float>.allocate(capacity: 1)
 
     var peakLevel: Float { peak.pointee }
+    private let eq = Equalizer()
+    /// Band gains in dB (`Equalizer.frequencies`).
+    var eqGains: [Float] = [] { didSet { applyEQ() } }
+    private func applyEQ() {
+        eq.set(eqGains, sampleRate: Float(aggregateID.read(kAudioDevicePropertyNominalSampleRate, default: Float64(48000))))
+    }
 
     /// Delay added to the app's audio: the tap's input buffer plus the aggregate's output path
     /// (buffer, safety offset, device latency), in ms.
@@ -40,7 +46,7 @@ final class AppTap {
         set { target.pointee = newValue }
     }
 
-    init?(processes: Set<AudioObjectID>, deviceUID: String, gain: Float) {
+    init?(processes: Set<AudioObjectID>, deviceUID: String, gain: Float, eqGains: [Float]) {
         self.processes = processes
         self.deviceUID = deviceUID
         target.pointee = gain
@@ -48,6 +54,8 @@ final class AppTap {
         peak.pointee = 0
         do {
             try start()
+            self.eqGains = eqGains
+            applyEQ()   // didSet doesn't run inside init
             log.info("tap on \(deviceUID, privacy: .public) gain \(gain) added latency \(self.addedLatencyMs, format: .fixed(precision: 1)) ms")
             let peak = self.peak
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -90,9 +98,9 @@ final class AppTap {
         ]
         try check(AudioHardwareCreateAggregateDevice(config as CFDictionary, &aggregateID), "create aggregate")
 
-        let target = self.target, current = self.current, peak = self.peak
+        let target = self.target, current = self.current, peak = self.peak, eq = self.eq
         try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil) { _, input, _, output, _ in
-            AppTap.render(input: input, output: output, target: target.pointee, current: current, peak: peak)
+            AppTap.render(input: input, output: output, target: target.pointee, current: current, peak: peak, eq: eq)
         }, "create IOProc")
         try check(AudioDeviceStart(aggregateID, procID), "start device")
     }
@@ -119,7 +127,8 @@ final class AppTap {
                                output: UnsafeMutablePointer<AudioBufferList>,
                                target: Float,
                                current: UnsafeMutablePointer<Float>,
-                               peak: UnsafeMutablePointer<Float>) {
+                               peak: UnsafeMutablePointer<Float>,
+                               eq: Equalizer) {
         let outs = UnsafeMutableAudioBufferListPointer(output)
         for buf in outs { if let d = buf.mData { memset(d, 0, Int(buf.mDataByteSize)) } }
 
@@ -137,8 +146,9 @@ final class AppTap {
         let step = (target - g) / Float(frames)
         for f in 0..<frames {
             g += step
-            let l = s[f * inCh], r = inCh > 1 ? s[f * inCh + 1] : l
+            var l = s[f * inCh], r = inCh > 1 ? s[f * inCh + 1] : l
             peak.pointee = max(peak.pointee, abs(l))
+            eq.process(&l, &r)
             if outCh == 1 {
                 d[f] = (l + r) * 0.5 * g
             } else {

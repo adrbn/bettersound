@@ -67,7 +67,8 @@ struct MixerView: View {
     private func appRow(_ app: AppRow) -> some View {
         let muted = mixer.isMuted(app.id)
         let route = mixer.route(app.id).flatMap { uid in mixer.devices.first { $0.uid == uid } }
-        return HStack(spacing: 8) {
+        let eqOn = !Equalizer.isFlat(mixer.eq(app.id))
+        return VStack(spacing: 6) { HStack(spacing: 8) {
             Button { mixer.toggleMute(app.id) } label: {
                 Image(nsImage: app.icon).resizable().frame(width: 22, height: 22)
                     .opacity(muted ? 0.35 : 1)
@@ -77,6 +78,13 @@ struct MixerView: View {
 
             Slider(value: Binding(get: { Double(muted ? 0 : mixer.volume(app.id)) },
                                   set: { mixer.setVolume(app.id, Float($0)) }))
+
+            Button { mixer.eqOpen = mixer.eqOpen == app.id ? nil : app.id } label: {
+                Image(systemName: "slider.vertical.3")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(eqOn || mixer.eqOpen == app.id ? Color.accentColor : .primary)
+            .help(Text("Equalizer"))
 
             Menu {
                 Picker("Output", selection: Binding(
@@ -94,6 +102,8 @@ struct MixerView: View {
             .fixedSize()
             .foregroundStyle(.secondary)
         }
+        if mixer.eqOpen == app.id { EQView(gains: Binding(get: { mixer.eq(app.id) }, set: { mixer.setEQ(app.id, $0) })) }
+        }
     }
 
     private var permissionRow: some View {
@@ -105,6 +115,42 @@ struct MixerView: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 4)
     }
+}
+
+/// Presets plus one vertical slider per band, in dB.
+private struct EQView: View {
+    @Binding var gains: [Float]
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Picker("", selection: Binding(
+                get: { Equalizer.presets.first { $0.gains == gains }?.name ?? "" },
+                set: { name in if let p = Equalizer.presets.first(where: { $0.name == name }) { gains = p.gains } })) {
+                ForEach(Equalizer.presets, id: \.name) { Text(LocalizedStringKey($0.name)).tag($0.name) }
+            }
+            .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+
+            HStack(spacing: 0) {
+                ForEach(Equalizer.frequencies.indices, id: \.self) { i in
+                    VStack(spacing: 2) {
+                        Slider(value: Binding(get: { Double(gains[i]) }, set: { v in
+                            var g = gains; g[i] = Float(v.rounded()); gains = g
+                        }), in: Double(-Equalizer.maxDB)...Double(Equalizer.maxDB))
+                        .controlSize(.mini)
+                        .frame(width: 72)
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: 26, height: 72)
+                        Text(verbatim: Self.label(Equalizer.frequencies[i]))
+                            .font(.system(size: 9)).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .padding(.bottom, 4)
+    }
+
+    private static func label(_ f: Float) -> String { f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))" }
 }
 
 /// Highlights on hover like a menu item.
